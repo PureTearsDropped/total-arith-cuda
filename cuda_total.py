@@ -161,11 +161,13 @@ def tot_div(a, b):
 # Cayley–Dickson の 実装 (cd_conj / cd_prod / cd_omega) は total_core に 一本化。
 # **添字順**: ここ (torch 側) は T[k,i,j]。numpy 側 (`Alg.T`) は T[i,j,k] — 転置している。
 # 変換は total_core.to_kij / to_ijk の 一箇所だけ。理由と 対応表は total_core の docstring。
-def wiring_tensor(kind, M=None, device=None, ternary=True):
+def wiring_tensor(kind, M=None, device=None, ternary=True, gammas=None):
     """配線表 T[k,i,j]。**T を 差し替えると 同じカーネルが 別の 代数に なる**。
 
        kind:
          'cd'      Cayley–Dickson (XOR 経路) — ℂ/ℍ/𝕆/セデニオン  … M 必須
+                   gammas=(±1, …) で 段ごとの 符号 → 分解型（分解型複素数・分解型四元数 ≅ M₂(ℝ)・
+                   分解型八元数 …）。既定 None は 従来の 表と ビット一致
          'cyclic'  巡回畳み込み ℤ/M                              … M 必須
          Alg       nested_registry の 代数 (`.T` = T[i,j,k]) を そのまま — M は 検査のみ
          str       上以外の 文字列は nested_registry.ALGS の プリセット名として 引く
@@ -178,12 +180,12 @@ def wiring_tensor(kind, M=None, device=None, ternary=True):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if isinstance(kind, str) and kind == "cd":
         assert M is not None, "'cd' には M が 要る"
-        OM = cd_omega(M)
+        OM = cd_omega(M, gammas)
         Tn = np.zeros((M, M, M))
         for i in range(M):
             for j in range(M):
                 Tn[i ^ j, i, j] = float(OM[i, j])
-        name = f"cd{M}"
+        name = f"cd{M}" if gammas is None else f"cd{M}{''.join('+' if g > 0 else '-' for g in gammas)}"
     elif isinstance(kind, str) and kind == "cyclic":
         assert M is not None, "'cyclic' には M が 要る"
         Tn = np.zeros((M, M, M))

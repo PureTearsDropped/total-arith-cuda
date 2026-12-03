@@ -67,6 +67,38 @@ def test_cd_conventions():
             f"共役は 実部以外の 反転: M={M}"
 
 
+def test_cd_split_forms():
+    """段ごとの 符号 γ（2026-12 追加）: 既定 = 従来の 表と ビット一致、分解型の 性質。"""
+    rng = np.random.default_rng(0)
+    for M in CD_DIMS:                                           # 全段 −1 を 明示しても 従来と 同じ
+        L = M.bit_length() - 1
+        assert np.array_equal(tc.cd_omega(M, (-1,) * L), tc.cd_omega(M))
+    # 分解型複素数: j² = +1、(1 + j)(1 − j) = 0（零因子）
+    E = np.eye(2)
+    assert np.allclose(tc.cd_prod(E[1], E[1], (1,)), E[0])
+    assert np.allclose(tc.cd_prod(E[0] + E[1], E[0] - E[1], (1,)), 0)
+    # 分解型四元数 (−1, +1) と 分解型八元数 (−1, −1, +1): ノルム x̄x は 不定符号だが 積を 保つ（合成代数）
+    for M, g in [(4, (-1, 1)), (8, (-1, -1, 1))]:
+        x, y = rng.normal(size=M), rng.normal(size=M)
+        nrm = lambda z: tc.cd_prod(tc.cd_conj(z), z, g)[0]
+        assert np.allclose(tc.cd_prod(tc.cd_conj(x), x, g)[1:], 0)                       # x̄x は 実数
+        assert np.isclose(nrm(tc.cd_prod(x, y, g)), nrm(x) * nrm(y))                   # 積を 保つ
+        sq = [tc.cd_prod(np.eye(M)[i], np.eye(M)[i], g)[0] for i in range(1, M)]
+        assert sorted(set(np.round(sq))) == [-1.0, 1.0]                               # 虚部の 二乗に ±1 が 混ざる
+        assert np.allclose(tc.cd_prod(tc.cd_prod(x, x, g), y, g), tc.cd_prod(x, tc.cd_prod(x, y, g), g))   # 交代性
+    # 分解型四元数は 結合的、分解型八元数は 非結合
+    x, y, z = rng.normal(size=(3, 4)); g = (-1, 1)
+    assert np.allclose(tc.cd_prod(tc.cd_prod(x, y, g), z, g), tc.cd_prod(x, tc.cd_prod(y, z, g), g))
+    x, y, z = rng.normal(size=(3, 8)); g = (-1, -1, 1)
+    assert not np.allclose(tc.cd_prod(tc.cd_prod(x, y, g), z, g), tc.cd_prod(x, tc.cd_prod(y, z, g), g))
+    # 配線表も 三値のまま・GPU の 群積が numpy と 一致
+    T = wiring_tensor('cd', 8, device=DEV, gammas=(-1, -1, 1))
+    assert tc.is_ternary(T.cpu().numpy())
+    a, b = rng.normal(size=(2, 8))
+    got = group_mul(T, Tot(torch.tensor(a, device=DEV)), Tot(torch.tensor(b, device=DEV))).val.cpu().numpy()
+    assert np.allclose(got, tc.cd_prod(a, b, (-1, -1, 1)), atol=1e-5)
+
+
 # ---------------------------------------------------------------- ② 添字順
 def test_index_order_roundtrip():
     rng = np.random.default_rng(0)

@@ -122,37 +122,49 @@ def cd_conj(x):
     return np.concatenate([cd_conj(x[:h]), -x[h:]])
 
 
-def cd_prod(x, y):
-    "Cayley–Dickson 積 (a,b)(c,d) = (ac − d̄b, da + bc̄) — 全リポ共通の 規約"
+def cd_prod(x, y, gammas=None):
+    """Cayley–Dickson 積 (a,b)(c,d) = (ac + γ·d̄b, da + bc̄) — 全リポ共通の 規約。
+       γ は 倍にする 段ごとの 符号（gammas[ℓ] が 次元 2^{ℓ+1} を 作る 段）。既定は 全段 γ = −1
+       （ℂ/ℍ/𝕆/セデニオン = 従来の 表と ビット一致）。どこかを +1 に すると 分解型
+       （(+1) = 分解型複素数, (−1, +1) = 分解型四元数 ≅ M₂(ℝ), (−1, −1, +1) = 分解型八元数）。"""
     n = len(x)
     if n == 1:
         return x * y
     h = n // 2
+    lvl = h.bit_length() - 1                            # この 段の 添字（h = 2^lvl）
+    g = -1 if gammas is None else gammas[lvl]
+    inner = None if gammas is None else gammas[:lvl]
     a, b, c, d = x[:h], x[h:], y[:h], y[h:]
-    return np.concatenate([cd_prod(a, c) - cd_prod(cd_conj(d), b),
-                           cd_prod(d, a) + cd_prod(b, cd_conj(c))])
+    return np.concatenate([cd_prod(a, c, inner) + g * cd_prod(cd_conj(d), b, inner),
+                           cd_prod(d, a, inner) + cd_prod(b, cd_conj(c), inner)])
 
 
 _OMEGA_CACHE = {}
 
 
-def cd_omega(M):
+def cd_omega(M, gammas=None):
     """符号表 OMEGA[i,j] ∈ {−1,+1}、経路 = i⊕j（XOR routing）。M は 2 の冪。
+       gammas: 段ごとの 符号（cd_prod を 見よ）。既定 None = 全段 −1（従来の 表）。
 
-       XOR 経路が 破れないことを その場で 検査する — 「配線＝計算」が 成り立つ 根拠。"""
-    if M in _OMEGA_CACHE:
-        return _OMEGA_CACHE[M]
+       XOR 経路が 破れないことを その場で 検査する — 「配線＝計算」が 成り立つ 根拠
+       （符号を 変えても 経路は 変わらない: 分解型も 同じ 配線で 符号だけが 違う）。"""
+    key = (M, None if gammas is None else tuple(int(g) for g in gammas))
+    if key in _OMEGA_CACHE:
+        return _OMEGA_CACHE[key]
     assert M >= 1 and (M & (M - 1)) == 0, f"Cayley–Dickson は 2 の冪のみ: M={M}"
+    if gammas is not None:
+        assert len(gammas) == M.bit_length() - 1 and all(g in (-1, 1) for g in gammas), \
+            f"gammas は 段の数 {M.bit_length() - 1} 個の ±1: {gammas}"
     E = np.eye(M)
     OM = np.zeros((M, M), dtype=int)
     for i in range(M):
         for j in range(M):
-            v = cd_prod(E[i], E[j])
+            v = cd_prod(E[i], E[j], gammas)
             k = int(np.argmax(np.abs(v)))
             assert k == (i ^ j), f"XOR routing 破れ M={M} ({i},{j})"
             OM[i, j] = int(np.sign(v[k]))
     OM.setflags(write=False)
-    _OMEGA_CACHE[M] = OM
+    _OMEGA_CACHE[key] = OM
     return OM
 
 

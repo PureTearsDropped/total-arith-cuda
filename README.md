@@ -338,6 +338,15 @@ pseudo-inverse is discontinuous where the rank changes, so at a zero divisor the
 `a` is the constant-rank derivative only — the `SING` flag says you are there.
 `self_test_right_and_grad()` runs these checks.
 
+**Split forms of Cayley–Dickson (2026-12).** `cd_prod(x, y, gammas)`, `cd_omega(M, gammas)` and
+`wiring_tensor('cd', M, gammas=...)` take one sign γ per doubling step in
+`(a,b)(c,d) = (ac + γ·d̄b, da + bc̄)`. The default (all γ = −1) is bit-identical to the old tables
+(tested). γ = +1 somewhere gives a split form: `(1,)` split-complex (j² = +1), `(−1, 1)`
+split-quaternions ≅ M₂(ℝ) (associative, indefinite norm a² + b² − c² − d² still multiplicative),
+`(−1, −1, 1)` split-octonions (alternative, non-associative, norm multiplicative). The XOR routing
+is unchanged, so every split form is the same wiring with different signs and stays ternary; the
+GPU `group_mul` matches numpy. Python only for now — the Julia twin still builds the default table.
+
 ### `hyper_transcend.py` — transcendental functions for any-M hypercomplex (Python twin of Julia)
 
 `exp / log / sqrt / ^ / sin / cos / sinh / cosh` and a linear-ODE mover `left_action(a,x0,t)`
@@ -609,6 +618,7 @@ an issue reporting the result (either way) is welcome.
 - **事前証明モード** (`tot="auto"`): 演算前の範囲検査1回で「級数中に事故は起き得ない」を証明したら内部検査を省略（ビット一致のまま税 3.19×→1.41×）。サブノーマル濃度が数%を超える CPU データでは素の IEEE より**速くなる**（100%で3.03×・全域側は濃度非依存フラット＝定時性）。
 
 - **右からの割り算と微分できる solve（2026-12）**: `fused_solve_right(T, c, x)` は `y·c = x` を解く。右からの掛け算の行列 `R_c[k,i] = Σ_j T[k,i,j] c_j` は、i と j を入れ替えた表 `T[k,j,i]` での左からの掛け算の行列そのものなので、同じ融合カーネルに `T.transpose(1,2)` を渡すだけ（共役の恒等式に頼らない＝登録したどの代数でも成り立つ）。非結合な代数では左右の解は別の元になる（検算済み）。`solve_diff(T, a, x, side, precise)` は `(y, flag)` を返し、擬似逆の微分（Golub–Pereyra）で `a` と `x` へ勾配を流す。`precise=True` は float64 の `pinv`（旗は同じ二層検算）、`False` は値を融合カーネル（fp32）で出す。`gradcheck` で照合（正則: `a` と `x`／零因子: `x` と階数を保つ方向）。但し書き: 擬似逆は階数が変わる所で不連続なので、零因子での `a` への勾配は階数を保つ方向の微分でしかない——そこにいることは `SING` 旗が知らせる。検算は `self_test_right_and_grad()`。
+- **Cayley–Dickson の分解型（2026-12）**: `cd_prod`・`cd_omega`・`wiring_tensor('cd', …)` に段ごとの符号 `gammas` を追加（(a,b)(c,d) = (ac + γ·d̄b, da + bc̄)）。既定（全段 −1）は従来の表とビット一致（検査済み）。`(1,)` で分解型複素数、`(−1, 1)` で分解型四元数 ≅ M₂(ℝ)、`(−1, −1, 1)` で分解型八元数。XOR 経路は変わらず符号だけが違うので、どれも同じ配線・三値のまま。いまは Python 側のみ（Julia の双子は既定の表のまま）。
 
 **正直な但し書き**: フラグは*全域化イベントのみ*（`±MAX`/`ε`飽和・0除算）。float32の最近接丸めはフラグしない（方向を持たず片側境界にできないため）。
 
