@@ -24,6 +24,12 @@
   Not a proof that every hypercomplex analytic function is captured — for non-associative
   M ≥ 8 the branch of a matrix function and left-vs-right functions need case-by-case care;
   which identities hold is CHECKED, not assumed (run --test).
+
+  2026-09-02 (research): for Cayley–Dickson wirings (M = 2^k) the matrix function is not needed —
+  hyper_quad.py reduces every function here to scalar functions + bilinear via v² = −|v|²·e0
+  (cheaper by M³, and it shows the log of a zero divisor EXISTS in ℝ[z] ≅ ℂ while L_z is
+  singular).  This module keeps its matrix path and its SING verdict unchanged; whether to
+  dispatch CD wirings to hyper_quad is the maintainer's decision.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
