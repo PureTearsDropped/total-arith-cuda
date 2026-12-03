@@ -324,6 +324,20 @@ Julia CPU twin: `nsolve_batch` in `julia/NestedSeries.jl` (allocation-free singl
 2.3× vs the naive loop, 0.08M solves/s single-threaded ≈ single-core BLAS floor; values and
 flags match the sequential `nsolve_left` to 2.2e-15).
 
+**Right division and differentiable solve (2026-12).** `fused_solve_right(T, c, x)` solves
+`y·c = x`: the right-multiplication matrix `R_c[k,i] = Σ_j T[k,i,j] c_j` is exactly the
+left-multiplication matrix of the index-swapped table `T[k,j,i]`, so the same fused kernel
+runs on `T.transpose(1,2)` — no conjugation identity assumed, valid for any registered
+algebra. In a non-associative algebra the two divisions differ (tested: `y·c = x` holds,
+and the left solution is a different element). `solve_diff(T, a, x, side, precise)` returns
+`(y, flag)` with gradients to `a` and `x` through the pseudo-inverse derivative
+(Golub–Pereyra); `precise=True` gives a float64 `pinv` forward with the same two-tier flags,
+`precise=False` uses the fused fp32 kernel for the value. Checked by `gradcheck` (regular
+points: both `a` and `x`; zero divisors: `x` and the rank-preserving direction). Caveat: the
+pseudo-inverse is discontinuous where the rank changes, so at a zero divisor the gradient in
+`a` is the constant-rank derivative only — the `SING` flag says you are there.
+`self_test_right_and_grad()` runs these checks.
+
 ### `hyper_transcend.py` — transcendental functions for any-M hypercomplex (Python twin of Julia)
 
 `exp / log / sqrt / ^ / sin / cos / sinh / cosh` and a linear-ODE mover `left_action(a,x0,t)`
@@ -593,6 +607,8 @@ an issue reporting the result (either way) is welcome.
 - **広く貯めて最後に1回丸め**。群積/MACはfloat64で貯めて最後に一度だけ飽和（＝positの*quire*と同じ規律）。
 - **表2枚→演算族の自動導出**: `nop`（五モード: 左結合/右結合/対称/左作用/右作用——別実装のまま分け、一致は測って主張）・`bop`（二項演算＝ペンシル (α,β) 座標から生成: 積・Jordan・交換子=L−R・反交換子=L+R・任意係数、逆演算も自動）・`emap`（行列の要素写像＝活性化の形・任意関数可）・`nnormalize`（単位化・0→0）・`nsolve`（解く除算three面）。測った法則: 五モード一致⟺べき結合性（破れの初出は mat2⟨𝕆⟩）。
 - **事前証明モード** (`tot="auto"`): 演算前の範囲検査1回で「級数中に事故は起き得ない」を証明したら内部検査を省略（ビット一致のまま税 3.19×→1.41×）。サブノーマル濃度が数%を超える CPU データでは素の IEEE より**速くなる**（100%で3.03×・全域側は濃度非依存フラット＝定時性）。
+
+- **右からの割り算と微分できる solve（2026-12）**: `fused_solve_right(T, c, x)` は `y·c = x` を解く。右からの掛け算の行列 `R_c[k,i] = Σ_j T[k,i,j] c_j` は、i と j を入れ替えた表 `T[k,j,i]` での左からの掛け算の行列そのものなので、同じ融合カーネルに `T.transpose(1,2)` を渡すだけ（共役の恒等式に頼らない＝登録したどの代数でも成り立つ）。非結合な代数では左右の解は別の元になる（検算済み）。`solve_diff(T, a, x, side, precise)` は `(y, flag)` を返し、擬似逆の微分（Golub–Pereyra）で `a` と `x` へ勾配を流す。`precise=True` は float64 の `pinv`（旗は同じ二層検算）、`False` は値を融合カーネル（fp32）で出す。`gradcheck` で照合（正則: `a` と `x`／零因子: `x` と階数を保つ方向）。但し書き: 擬似逆は階数が変わる所で不連続なので、零因子での `a` への勾配は階数を保つ方向の微分でしかない——そこにいることは `SING` 旗が知らせる。検算は `self_test_right_and_grad()`。
 
 **正直な但し書き**: フラグは*全域化イベントのみ*（`±MAX`/`ε`飽和・0除算）。float32の最近接丸めはフラグしない（方向を持たず片側境界にできないため）。
 

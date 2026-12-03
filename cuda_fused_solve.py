@@ -97,6 +97,79 @@ def fused_solve(T, a, x, K=25, tol=1e-3):
     return Tot(yv.reshape(shp), yf.reshape(shp))
 
 
+def fused_solve_right(T, c, x, K=25, tol=1e-3):
+    """solve y·c = x (右からの 割り算・バッチ)。非可換・非結合の 代数では 左右は 別物。
+       右からの 掛け算 y ↦ y·c の 行列 R_c[k,i] = Σ_j T[k,i,j]·c_j は、配線表の i と j を
+       入れ替えた 表 T'[k,i,j] = T[k,j,i] での「左からの 掛け算の 行列」そのもの
+       ⟹ 同じ 融合カーネルに T' を 渡すだけ（共役の 恒等式に 頼らない — 任意の 代数で 成り立つ）。
+       フラグの 意味は fused_solve と 同じ。"""
+    return fused_solve(T.transpose(1, 2).contiguous(), c, x, K=K, tol=tol)
+
+
+# ---------------------------------------------------------------- 微分できる solve（学習用）
+def _mult_matrix(T, a, side):
+    "左: L_a[k,j] = Σ_i T[k,i,j] a_i ／ 右: R_a[k,i] = Σ_j T[k,i,j] a_j（どちらも (…, M, M)）"
+    return torch.einsum('kij,...i->...kj', T, a) if side == 'left' else torch.einsum('kij,...j->...ki', T, a)
+
+
+def _two_layer_flags(L, y, x, tol):
+    "カーネルの ④ 二層検算を torch で（precise 経路用・同じ 閾値・同じ 語彙）"
+    res = (L @ y[..., None])[..., 0] - x
+    r1 = res.abs().amax(-1) / (x.abs().amax(-1) + 1e-30)
+    r2 = (L.transpose(-1, -2) @ res[..., None])[..., 0].abs().amax(-1) / ((L.abs().amax((-1, -2)) + 1e-30) * (x.abs().amax(-1) + 1e-30))
+    f = torch.where(r1 < tol, 0, torch.where(r2 < tol, int(SING_F), int(SING_F) | int(INEXACT_F)))
+    return f.to(torch.uint8)
+
+
+class _SolveFn(torch.autograd.Function):
+    """y = L(a)⁺ x の 自動微分。L(a) は a に 線形（配線の 重み和）。
+       逆伝播は 擬似逆の 微分（Golub–Pereyra 1973）— 特異（零因子）でも 正しい:
+         dL⁺ = −L⁺ dL L⁺ + L⁺L⁺ᵀ dLᵀ (I − L L⁺) + (I − L⁺L) dLᵀ L⁺ᵀ L⁺
+       注意: 擬似逆は 階数が 変わる所で 不連続。零因子（SING）での a への 勾配は 階数を 保つ 方向の
+       微分で、任意方向の 微分では ない — 旗 SING が その 状況を 知らせる。
+       順伝播の 値: precise=False → 融合カーネル（fp32）／ True → float64 の pinv。
+       旗は 値と 一緒に 返すが 微分しない（旗は 事実の 主張であって 連続量ではない）。"""
+    @staticmethod
+    def forward(ctx, a, x, T, side, precise, K, tol):
+        T64 = T.double(); L = _mult_matrix(T64, a.double(), side)
+        if precise:
+            P = torch.linalg.pinv(L); y = (P @ x.double()[..., None])[..., 0]
+            flag = _two_layer_flags(L, y, x.double(), tol)
+            flag = flag[..., None].expand(y.shape).contiguous()
+        else:
+            out = (fused_solve if side == 'left' else fused_solve_right)(T, a.detach(), x.detach(), K=K, tol=tol)
+            y, flag = out.val.double(), out.flag
+            P = torch.linalg.pinv(L)                                      # 逆伝播用（値は カーネルの もの）
+        y64 = (P @ x.double()[..., None])[..., 0]                         # 逆伝播は L⁺x の 微分（値の 精度と 独立に 一貫）
+        ctx.save_for_backward(L, P, y64, x.double()); ctx.T, ctx.side, ctx.dtype = T64, side, a.dtype
+        ctx.mark_non_differentiable(flag)
+        return y.to(a.dtype), flag
+
+    @staticmethod
+    def backward(ctx, gy, gflag):
+        L, P, y, x = ctx.saved_tensors; gy = gy.double(); M = L.shape[-1]
+        I = torch.eye(M, dtype=L.dtype, device=L.device)
+        col = lambda v: v[..., :, None]; row = lambda v: v[..., None, :]
+        gx = (P.transpose(-1, -2) @ col(gy))[..., 0]                      # ∂/∂x = L⁺ᵀ gy
+        # ∂/∂L ⟨gy, L⁺x⟩（Golub–Pereyra の 三項を 転置して 勾配に）:
+        #   −gx yᵀ  +  (x − L y)(L⁺L⁺ᵀ gy)ᵀ  +  (L⁺ᵀ y)((I − L⁺L) gy)ᵀ
+        res = x - (L @ col(y))[..., 0]                                    # 値域の 外の 残差（零因子のとき 非零）
+        gL = -col(gx) @ row(y) \
+             + col(res) @ row((P @ P.transpose(-1, -2) @ col(gy))[..., 0]) \
+             + col((P.transpose(-1, -2) @ col(y))[..., 0]) @ row(((I - P @ L) @ col(gy))[..., 0])
+        # a への 連鎖: L[k,j] = Σ_i T[k,i,j] a_i（左）／ L[k,i] = Σ_j T[k,i,j] a_j（右）
+        ga = torch.einsum('kij,...kj->...i', ctx.T, gL) if ctx.side == 'left' else torch.einsum('kij,...ki->...j', ctx.T, gL)
+        return ga.to(ctx.dtype), gx.to(ctx.dtype), None, None, None, None, None
+
+
+def solve_diff(T, a, x, side='left', precise=False, K=25, tol=1e-3):
+    """微分できる solve: side='left' は a·y = x、'right' は y·a = x。
+       返り値 (y, flag): y は a と x へ 勾配が 流れる テンソル、flag は fused_solve と 同じ 語彙
+       （0 = 厳密解 / SING = 最小二乗のみ / SING|INEXACT = 未収束）。
+       precise=True で float64 の pinv（研究・検算用）、False で 融合カーネル（fp32・速い）。"""
+    return _SolveFn.apply(a, x, T, side, precise, K, tol)
+
+
 # ---------------------------------------------------------------- 参照実装(非融合・意味論の影)
 def unfused_solve(T, av, K=25):
     "バッチ torch 実装 (毎反復 カーネル起動+HBM 往復) — ベンチの 比較対象・値の 二証人"
@@ -156,6 +229,53 @@ def self_test():
     assert torch.isfinite(yb.val).all() and int(yb.flag[0].min()) > 0
     print(f"  ④ NaN毒: 出力有限・フラグ伝播 ✓")
     print("★ 融合solve = nsolve の忠実な影 (値: pinv二証人・フラグ: 二層検算+入力OR)")
+
+
+def self_test_right_and_grad():
+    """右からの solve と 微分できる solve の 検算（2026-12 追加）。"""
+    dev = torch.device('cuda')
+    torch.manual_seed(0)
+    T = wiring_tensor('cd', 16, dev)
+    print("cuda_fused_solve — 右割り・微分 の 照合")
+    B = 2048
+    cv = torch.randn(B, 16, device=dev, dtype=torch.float64)
+    xv = torch.randn(B, 16, device=dev, dtype=torch.float64)
+    zi = torch.arange(0, B, 8); cv[zi] = 0.0; cv[zi, 3] = 1.0; cv[zi, 10] = 1.0   # 零因子を 混ぜる
+    y = fused_solve_right(T, cv, xv)
+    # ⑤ 右割り: pinv(R_c)(float64) と 一致・正則は clean・零因子は SING
+    R64 = _mult_matrix(T.double(), cv, 'right')
+    y_ref = (torch.linalg.pinv(R64) @ xv[..., None])[..., 0]
+    reg = torch.ones(B, dtype=torch.bool, device=dev); reg[zi] = False
+    rel = (y.val.double() - y_ref).abs().amax() / y_ref.abs().amax()
+    assert rel < 2e-3 and int(y.flag[reg].amax()) == 0 and bool(((y.flag[zi] & SING_F) == SING_F).all())
+    # 定義の 確認: 正則なら y·c = x（group_mul で 掛け戻す）
+    from cuda_total import group_mul
+    back = group_mul(T, Tot(y.val[reg]), Tot(cv[reg].float())).val.double()
+    assert (back - xv[reg]).abs().amax() < 1e-3
+    # 非結合の 代数で 左と 右は 別物（同じ c, x で 解が 違う）
+    yl = fused_solve(T, cv[reg], xv[reg])
+    assert (yl.val - y.val[reg]).abs().amax() > 1e-1
+    print(f"  ⑤ 右割り {int(reg.sum())} 件: pinv(R_c) と 相対 {rel:.1e}・y·c = x・左割りとは 別の 解・零因子は SING ✓")
+    # ⑥ 微分（precise=True, float64）: 有限差分と 照合
+    #    正則: a と x の 両方。零因子: 擬似逆は 階数が 変わる所で 不連続なので、任意方向の 有限差分には
+    #    意味が ない（a を 少し 動かすと 一般に 正則に 戻り 値が 跳ぶ）。Golub–Pereyra は 階数を 保つ 方向の
+    #    微分 — 零因子では x 方向 と 零因子の 大きさ s（a = s·z, 階数 12 を 保つ）方向で 照合する。
+    gc = lambda f, xs: torch.autograd.gradcheck(f, xs, eps=1e-6, atol=1e-5, rtol=1e-4)
+    for side in ('left', 'right'):
+        a = torch.randn(3, 16, device=dev, dtype=torch.float64, requires_grad=True)
+        x = torch.randn(3, 16, device=dev, dtype=torch.float64, requires_grad=True)
+        assert gc(lambda a_, x_: solve_diff(T, a_, x_, side=side, precise=True)[0], (a, x))
+        z = cv[zi[:3]].clone(); sc = torch.rand(3, 1, device=dev, dtype=torch.float64).add(0.5).requires_grad_(True)
+        assert gc(lambda s_, x_: solve_diff(T, s_ * z, x_, side=side, precise=True)[0], (sc, x))
+    print("  ⑥ 微分（擬似逆の 微分, float64）: 正則は a・x、零因子は 階数を 保つ方向と x で 有限差分と 一致（左・右）✓")
+    # ⑦ 融合カーネル経路: 値は fp32 で pinv と 一致・勾配は precise 経路と 同一（同じ 逆伝播）
+    a = torch.randn(64, 16, device=dev, dtype=torch.float64, requires_grad=True); x = torch.randn(64, 16, device=dev, dtype=torch.float64)
+    yk, fk = solve_diff(T, a, x, side='right'); (yk ** 2).sum().backward(); gk = a.grad.clone(); a.grad = None
+    yp, fp = solve_diff(T, a, x, side='right', precise=True); (yp ** 2).sum().backward(); gp = a.grad.clone()
+    assert (yk - yp).abs().amax() / yp.abs().amax() < 2e-3 and int(fk.max()) == 0 and int(fp.max()) == 0
+    assert (gk - gp).abs().amax() / gp.abs().amax() < 2e-2
+    print("  ⑦ 融合カーネル経路: 値は precise と fp32 精度で 一致・旗 clean・勾配も 一致 ✓")
+    print("★ 右割り・微分できる solve: 意味論は nsolve と 同じ 二証人（pinv）で 裏づけ")
 
 
 def benchmark():
@@ -235,5 +355,6 @@ def quality_report():
 
 if __name__ == "__main__":
     self_test()
+    self_test_right_and_grad()
     benchmark()
     quality_report()
